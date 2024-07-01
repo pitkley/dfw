@@ -353,8 +353,7 @@ impl Process<Nftables> for ContainerToContainer {
 
         if let Some(same_network_verdict) = self.same_network_verdict {
             for network in ctx.network_map.values() {
-                let network_id = network.id.as_ref().expect("Docker network ID missing");
-                let bridge_name = get_bridge_name(network_id)?;
+                let bridge_name = get_bridge_name(network)?;
                 trace!(ctx.logger, "Got bridge name";
                        o!("network_name" => &network.name,
                           "bridge_name" => &bridge_name));
@@ -391,7 +390,7 @@ impl Process<Nftables> for ContainerToContainerRule {
                     o!("network_name" => &self.network,
                         "network" => format!("{:?}", network)));
         let network_id = network.id.as_ref().expect("Docker network ID missing");
-        let bridge_name = get_bridge_name(network_id)?;
+        let bridge_name = get_bridge_name(network)?;
         trace!(ctx.logger, "Got bridge name";
                     o!("network_name" => &network.name,
                         "bridge_name" => &bridge_name));
@@ -415,7 +414,7 @@ impl Process<Nftables> for ContainerToContainerRule {
                         o!("network_name" => &network.name,
                             "src_network" => format!("{:?}", src_network)));
 
-            let bridge_name = get_bridge_name(network_id)?;
+            let bridge_name = get_bridge_name(network)?;
             trace!(ctx.logger, "Got bridge name";
                         o!("network_name" => &network.name,
                             "bridge_name" => &bridge_name));
@@ -447,8 +446,7 @@ impl Process<Nftables> for ContainerToContainerRule {
                         o!("network_name" => &network.name,
                             "dst_network" => format!("{:?}", dst_network)));
 
-            let network_id = network.id.as_ref().expect("Docker network ID missing");
-            let bridge_name = get_bridge_name(network_id)?;
+            let bridge_name = get_bridge_name(network)?;
             trace!(ctx.logger, "Got bridge name";
                         o!("network_name" => &network.name,
                             "bridge_name" => &bridge_name));
@@ -495,8 +493,7 @@ impl Process<Nftables> for ContainerToWiderWorld<super::types::EgressRuleOptions
                           "external_network_interface" => external_network_interface,
                           "default_policy" => &self.default_policy));
                 for network in ctx.network_map.values() {
-                    let network_id = network.id.as_ref().expect("Docker network ID missing");
-                    let bridge_name = get_bridge_name(network_id)?;
+                    let bridge_name = get_bridge_name(network)?;
                     trace!(ctx.logger, "Got bridge name";
                            o!("network_name" => &network.name,
                               "bridge_name" => &bridge_name));
@@ -541,7 +538,7 @@ impl Process<Nftables> for ContainerToWiderWorldRule<super::types::EgressRuleOpt
                 return Ok(None);
             };
             let network_id = network.id.as_ref().expect("Docker network ID missing");
-            let bridge_name = get_bridge_name(network_id)?;
+            let bridge_name = get_bridge_name(network)?;
             trace!(ctx.logger, "Got bridge name";
                    o!("network_name" => network_name,
                       "bridge_name" => &bridge_name));
@@ -619,8 +616,7 @@ impl Process<Nftables> for ContainerToHost {
 
         // Default policy
         for network in ctx.network_map.values() {
-            let network_id = network.id.as_ref().expect("Docker network ID missing");
-            let bridge_name = get_bridge_name(network_id)?;
+            let bridge_name = get_bridge_name(network)?;
             trace!(ctx.logger, "Got bridge name";
                    o!("network_name" => &network.name,
                       "bridge_name" => &bridge_name));
@@ -658,7 +654,7 @@ impl Process<Nftables> for ContainerToHostRule {
                       "network" => format!("{:?}", network)));
 
         let network_id = network.id.as_ref().expect("Docker network ID missing");
-        let bridge_name = get_bridge_name(network_id)?;
+        let bridge_name = get_bridge_name(network)?;
         trace!(ctx.logger, "Got bridge name";
                    o!("network_name" => &network.name,
                       "bridge_name" => &bridge_name));
@@ -839,7 +835,7 @@ impl Process<Nftables> for WiderWorldToContainerRule {
                       "network" => format!("{:?}", network)));
 
             let network_id = network.id.as_ref().expect("Docker network ID missing");
-            let bridge_name = get_bridge_name(network_id)?;
+            let bridge_name = get_bridge_name(network)?;
             trace!(ctx.logger, "Got bridge name";
                    o!("network_name" => &network.name,
                       "bridge_name" => &bridge_name));
