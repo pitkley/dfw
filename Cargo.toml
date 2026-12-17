@@ -45,7 +45,7 @@ thiserror = "2"
 url = "^2.5"
 
 [dev-dependencies]
-itertools = "0.15"
+itertools = "0.16"
 regex = "^1"
 pastey = "0.2"
 
