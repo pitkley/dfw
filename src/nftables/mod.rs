@@ -9,7 +9,7 @@
 
 //! This module implements the nftables backend for DFW.
 
-use crate::{FirewallBackend, ProcessContext, errors::*};
+use crate::{FirewallBackend, ProcessContext, errors::*, process::is_concrete_interface};
 use slog::{debug, info, o, trace};
 use std::{
     io::{BufWriter, prelude::*},
@@ -53,15 +53,6 @@ fn egress_interface<'a>(
     primary: Option<&'a str>,
 ) -> Option<&'a str> {
     rule.external_network_interface.as_deref().or(primary)
-}
-
-fn is_concrete_interface(interface: &str) -> bool {
-    // Linux interface names are at most 15 bytes, excluding the terminating NUL.
-    !matches!(interface, "" | "." | "..")
-        && interface.len() <= 15
-        && interface
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
 }
 
 fn validate_packet_mark(mark: types::NftablesPacketMark) -> Result<()> {

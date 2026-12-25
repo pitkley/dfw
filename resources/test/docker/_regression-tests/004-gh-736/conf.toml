@@ -1,0 +1,10 @@
+[global_defaults]
+external_network_interfaces = ["eth0", "eth1"]
+
+[container_to_wider_world]
+default_policy = "drop"
+
+[[container_to_wider_world.rules]]
+network = "PROJECT_egress"
+external_network_interface = "eth1"
+verdict = "accept"

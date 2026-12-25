@@ -123,6 +123,26 @@ where
     B: FirewallBackend,
     DFW<B>: Process<B>,
 {
+    pub(crate) fn all_bridges(&self) -> Result<Vec<String>> {
+        let mut bridges = Vec::new();
+        for network in self.network_map.values() {
+            if let Some(name) = docker_bridge_name(network)? {
+                bridges.push(name);
+            }
+        }
+        bridges.sort_unstable();
+        bridges.dedup();
+        Ok(bridges)
+    }
+
+    // GlobalDefaults handles the built-in bridge separately for host and egress policies.
+    pub(crate) fn user_bridges(&self) -> impl Iterator<Item = Result<String>> {
+        self.network_map
+            .iter()
+            .filter(|(name, _)| name.as_str() != "bridge")
+            .filter_map(|(_, network)| docker_bridge_name(network).transpose())
+    }
+
     /// Create a new instance of `ProcessDFW` for rule processing.
     pub fn new(
         docker: &'a Docker,
@@ -155,7 +175,7 @@ where
 
         let network_map = get_network_map(&networks).ok_or_else(|| anyhow!("no networks found"))?;
         trace!(logger, "Got map of networks";
-               o!("container_map" => format!("{:#?}", container_map)));
+               o!("network_map" => format!("{:#?}", network_map)));
 
         let external_network_interfaces = dfw
             .global_defaults
@@ -215,11 +235,13 @@ impl Default for ProcessingOptions {
     }
 }
 
-pub(crate) fn get_bridge_name(network_id: &str) -> Result<String> {
-    if network_id.len() < 12 {
-        bail!("network has to be longer than 12 characters");
-    }
-    Ok(format!("br-{}", &network_id[..12]))
+pub(crate) fn is_concrete_interface(interface: &str) -> bool {
+    // Linux interface names are at most 15 bytes, excluding the terminating NUL.
+    !matches!(interface, "" | "." | "..")
+        && interface.len() <= 15
+        && interface
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
 }
 
 pub(crate) fn docker_bridge_name(network: &Network) -> Result<Option<String>> {
@@ -232,9 +254,20 @@ pub(crate) fn docker_bridge_name(network: &Network) -> Result<Option<String>> {
         .and_then(|options| options.get("com.docker.network.bridge.name"))
         .filter(|name| !name.is_empty())
     {
+        // Interface names from Docker must never become firewall expressions or wildcards.
+        if !is_concrete_interface(name) {
+            bail!("unsupported Docker bridge interface name {name:?}");
+        }
         return Ok(Some(name.clone()));
     }
-    network.id.as_deref().map(get_bridge_name).transpose()
+    let Some(id) = network.id.as_deref() else {
+        return Ok(None);
+    };
+    let prefix = id
+        .get(..12)
+        .filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| anyhow!("invalid Docker network ID {id:?}"))?;
+    Ok(Some(format!("br-{prefix}")))
 }
 
 pub(crate) struct ContainerDnatEndpoints {
@@ -278,14 +311,7 @@ where
         if rule.src_container.is_some() {
             bail!("a container-DNAT rule with src_container requires src_network");
         }
-        let mut bridges = Vec::new();
-        for network in ctx.network_map.values() {
-            if let Some(name) = docker_bridge_name(network)? {
-                bridges.push(name);
-            }
-        }
-        bridges.sort_unstable();
-        bridges.dedup();
+        let bridges = ctx.all_bridges()?;
         (bridges, None)
     };
 
@@ -382,4 +408,43 @@ pub(crate) fn get_network_map(networks: &[Network]) -> Option<Map<String, Networ
 
 pub(crate) fn generate_marker(components: &[&str]) -> String {
     format!("DFW-MARKER:{}", components.join(";"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridge_options_override_the_network_id_only_for_bridges() {
+        let mut network = Network {
+            driver: Some("bridge".into()),
+            id: Some("0123456789abcdef".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            docker_bridge_name(&network).unwrap().as_deref(),
+            Some("br-0123456789ab")
+        );
+        for (name, expected) in [("", "br-0123456789ab"), ("br-custom", "br-custom")] {
+            network.options = Some([("com.docker.network.bridge.name".into(), name.into())].into());
+            assert_eq!(
+                docker_bridge_name(&network).unwrap().as_deref(),
+                Some(expected)
+            );
+        }
+        network.driver = Some("host".into());
+        assert_eq!(docker_bridge_name(&network).unwrap(), None);
+    }
+
+    #[test]
+    fn bridge_names_cannot_introduce_wildcard_matches() {
+        for name in ["br-*", "br-+"] {
+            let network = Network {
+                driver: Some("bridge".into()),
+                options: Some([("com.docker.network.bridge.name".into(), name.into())].into()),
+                ..Default::default()
+            };
+            assert!(docker_bridge_name(&network).is_err());
+        }
+    }
 }

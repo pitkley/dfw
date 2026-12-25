@@ -15,7 +15,6 @@ use super::{
 use crate::{FirewallBackend, errors::*, process::*, types::*};
 use anyhow::{Context, anyhow};
 use slog::{debug, info, o, trace};
-use std::collections::BTreeSet;
 use time::format_description::well_known::Rfc3339;
 
 impl Process<Iptables> for DFW<Iptables> {
@@ -200,15 +199,11 @@ impl Process<Iptables> for GlobalDefaults {
 
         // Enforce policy for default Docker-bridge (usually docker0) to access host-resources
         if let Some(bridge_network) = ctx.network_map.get("bridge")
-            && let Some(bridge_name) = bridge_network
-                .options
-                .as_ref()
-                .ok_or_else(|| anyhow!("couldn't get network options"))?
-                .get("com.docker.network.bridge.name")
+            && let Some(bridge_name) = docker_bridge_name(bridge_network)?
         {
             // Set policy for input-chain
             let rule = Rule::new("filter", DFW_INPUT_CHAIN)
-                .in_interface(bridge_name)
+                .in_interface(&bridge_name)
                 .jump(
                     &self
                         .default_docker_bridge_to_host_policy
@@ -222,7 +217,7 @@ impl Process<Iptables> for GlobalDefaults {
             if let Some(ref external_network_interfaces) = self.external_network_interfaces {
                 for external_network_interface in external_network_interfaces {
                     let rule = Rule::new("filter", DFW_FORWARD_CHAIN)
-                        .in_interface(bridge_name)
+                        .in_interface(&bridge_name)
                         .out_interface(external_network_interface)
                         .jump("ACCEPT")
                         .build()?;
@@ -257,17 +252,12 @@ impl Process<Iptables> for ContainerToContainer {
             rules.append(&mut ctc_rules);
         }
 
+        let bridges = ctx.all_bridges()?;
         if let Some(same_network_verdict) = self.same_network_verdict {
-            for network in ctx.network_map.values() {
-                let network_id = network.id.as_ref().expect("Docker network ID missing");
-                let bridge_name = get_bridge_name(network_id)?;
-                trace!(ctx.logger, "Got bridge name";
-                       o!("network_name" => &network.name,
-                          "bridge_name" => &bridge_name));
-
+            for bridge_name in &bridges {
                 let ipt_rule = Rule::new("filter", DFW_FORWARD_CHAIN)
-                    .in_interface(&bridge_name)
-                    .out_interface(&bridge_name)
+                    .in_interface(bridge_name)
+                    .out_interface(bridge_name)
                     .jump(&same_network_verdict.to_string().to_uppercase())
                     .build()?;
 
@@ -283,24 +273,6 @@ impl Process<Iptables> for ContainerToContainer {
 
         // The shared FORWARD chain also carries host ingress and Internet egress.
         // Apply this fallback only when both interfaces are Docker bridges.
-        let mut bridges = BTreeSet::new();
-        for network in ctx.network_map.values() {
-            if network.driver.as_deref() != Some("bridge") {
-                continue;
-            }
-            let bridge = match network
-                .options
-                .as_ref()
-                .and_then(|options| options.get("com.docker.network.bridge.name"))
-            {
-                Some(name) => name.clone(),
-                None => match network.id.as_deref() {
-                    Some(id) => get_bridge_name(id)?,
-                    None => continue,
-                },
-            };
-            bridges.insert(bridge);
-        }
         if !bridges.is_empty() {
             const DEFAULT_CHAIN: &str = "DFWRS_CTC_DEFAULT";
             let family = IptablesRuleDiscriminants::V4;
@@ -340,8 +312,12 @@ impl Process<Iptables> for ContainerToContainerRule {
                o!("network_name" => &self.network,
                   "network" => format!("{:?}", network)));
 
-        let network_id = network.id.as_ref().expect("Docker network ID missing");
-        let bridge_name = get_bridge_name(network_id)?;
+        let Some(network_id) = network.id.as_deref() else {
+            return Ok(None);
+        };
+        let Some(bridge_name) = docker_bridge_name(network)? else {
+            return Ok(None);
+        };
         trace!(ctx.logger, "Got bridge name";
                o!("network_name" => &network.name,
                   "bridge_name" => &bridge_name));
@@ -364,22 +340,14 @@ impl Process<Iptables> for ContainerToContainerRule {
                    o!("network_name" => &network.name,
                       "src_network" => format!("{:?}", src_network)));
 
-            let bridge_name = get_bridge_name(network_id)?;
-            trace!(ctx.logger, "Got bridge name";
-                   o!("network_name" => &network.name,
-                      "bridge_name" => &bridge_name));
-
-            ipt_rule
-                .in_interface(&bridge_name)
-                .out_interface(&bridge_name)
-                .source(
-                    src_network
-                        .ipv4_address
-                        .expect("IPv4 address for container missing")
-                        .split('/')
-                        .next()
-                        .ok_or_else(|| anyhow!("IPv4 address is empty"))?,
-                );
+            ipt_rule.source(
+                src_network
+                    .ipv4_address
+                    .expect("IPv4 address for container missing")
+                    .split('/')
+                    .next()
+                    .ok_or_else(|| anyhow!("IPv4 address is empty"))?,
+            );
         }
 
         if let Some(ref dst_container) = self.dst_container {
@@ -396,12 +364,7 @@ impl Process<Iptables> for ContainerToContainerRule {
                    o!("network_name" => &network.name,
                       "dst_network" => format!("{:?}", dst_network)));
 
-            let bridge_name = get_bridge_name(network_id)?;
-            trace!(ctx.logger, "Got bridge name";
-                   o!("network_name" => &network.name,
-                      "bridge_name" => &bridge_name));
-
-            ipt_rule.out_interface(&bridge_name).destination(
+            ipt_rule.destination(
                 dst_network
                     .ipv4_address
                     .expect("IPv4 address for container missing")
@@ -451,12 +414,8 @@ impl Process<Iptables> for ContainerToWiderWorld<NoEgressRuleOptions> {
                        o!("part" => "container_to_wider_world",
                           "external_network_interface" => external_network_interface,
                           "default_policy" => &self.default_policy));
-                for network in ctx.network_map.values() {
-                    let network_id = network.id.as_ref().expect("Docker network ID missing");
-                    let bridge_name = get_bridge_name(network_id)?;
-                    trace!(ctx.logger, "Got bridge name";
-                           o!("network_name" => &network.name,
-                              "bridge_name" => &bridge_name));
+                for bridge in ctx.user_bridges() {
+                    let bridge_name = bridge?;
 
                     let rule = Rule::new("filter", DFW_FORWARD_CHAIN)
                         .in_interface(&bridge_name)
@@ -497,8 +456,12 @@ impl Process<Iptables> for ContainerToWiderWorldRule<NoEgressRuleOptions> {
             let Some(network) = ctx.network_map.get(network_name) else {
                 return Ok(None);
             };
-            let network_id = network.id.as_ref().expect("Docker network ID missing");
-            let bridge_name = get_bridge_name(network_id)?;
+            let Some(network_id) = network.id.as_deref() else {
+                return Ok(None);
+            };
+            let Some(bridge_name) = docker_bridge_name(network)? else {
+                return Ok(None);
+            };
             trace!(ctx.logger, "Got bridge name";
                    o!("network_name" => network_name,
                       "bridge_name" => &bridge_name));
@@ -572,12 +535,8 @@ impl Process<Iptables> for ContainerToHost {
         }
 
         // Default policy
-        for network in ctx.network_map.values() {
-            let network_id = network.id.as_ref().expect("Docker network ID missing");
-            let bridge_name = get_bridge_name(network_id)?;
-            trace!(ctx.logger, "Got bridge name";
-                   o!("network_name" => &network.name,
-                      "bridge_name" => &bridge_name));
+        for bridge in ctx.user_bridges() {
+            let bridge_name = bridge?;
 
             let rule = Rule::new("filter", DFW_INPUT_CHAIN)
                 .in_interface(&bridge_name)
@@ -610,8 +569,12 @@ impl Process<Iptables> for ContainerToHostRule {
                o!("network_name" => &network.name,
                   "network" => format!("{:?}", network)));
 
-        let network_id = network.id.as_ref().expect("Docker network ID missing");
-        let bridge_name = get_bridge_name(network_id)?;
+        let Some(network_id) = network.id.as_deref() else {
+            return Ok(None);
+        };
+        let Some(bridge_name) = docker_bridge_name(network)? else {
+            return Ok(None);
+        };
         trace!(ctx.logger, "Got bridge name";
                o!("network_name" => &network.name,
                   "bridge_name" => &bridge_name));
@@ -705,8 +668,12 @@ impl Process<Iptables> for WiderWorldToContainerRule {
                    o!("network_name" => &network.name,
                       "network" => format!("{:?}", network)));
 
-            let network_id = network.id.as_ref().expect("Docker network ID missing");
-            let bridge_name = get_bridge_name(network_id)?;
+            let Some(network_id) = network.id.as_deref() else {
+                return Ok(None);
+            };
+            let Some(bridge_name) = docker_bridge_name(network)? else {
+                return Ok(None);
+            };
             trace!(ctx.logger, "Got bridge name";
                    o!("network_name" => &network.name,
                       "bridge_name" => &bridge_name));
