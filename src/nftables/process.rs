@@ -251,11 +251,7 @@ impl Process<Nftables> for GlobalDefaults {
 
         // Enforce policy for default Docker-bridge (usually docker0) to access host-resources
         if let Some(bridge_network) = ctx.network_map.get("bridge")
-            && let Some(bridge_name) = bridge_network
-                .options
-                .as_ref()
-                .ok_or_else(|| anyhow!("couldn't get network options"))?
-                .get("com.docker.network.bridge.name")
+            && let Some(bridge_name) = docker_bridge_name(bridge_network)?
         {
             // Set policy for input-chain
             rules.push(add_rule(
@@ -263,7 +259,7 @@ impl Process<Nftables> for GlobalDefaults {
                 "dfw",
                 "input",
                 &format!(
-                    "meta iifname {} meta mark set {DFW_MARK:#x} {}",
+                    "meta iifname \"{}\" meta mark set {DFW_MARK:#x} {}",
                     bridge_name, self.default_docker_bridge_to_host_policy,
                 ),
             ));
@@ -276,7 +272,7 @@ impl Process<Nftables> for GlobalDefaults {
                         "dfw",
                         "forward",
                         &format!(
-                            "meta iifname {} oifname {} meta mark set {DFW_MARK:#x} {}",
+                            "meta iifname \"{}\" oifname {} meta mark set {DFW_MARK:#x} {}",
                             bridge_name,
                             external_network_interface,
                             self.default_docker_bridge_to_host_policy,
@@ -352,15 +348,10 @@ impl Process<Nftables> for ContainerToContainer {
         }
 
         if let Some(same_network_verdict) = self.same_network_verdict {
-            for network in ctx.network_map.values() {
-                let bridge_name = get_bridge_name(network)?;
-                trace!(ctx.logger, "Got bridge name";
-                       o!("network_name" => &network.name,
-                          "bridge_name" => &bridge_name));
-
+            for bridge_name in ctx.all_bridges()? {
                 let rule = RuleBuilder::default()
-                    .in_interface(&bridge_name)
-                    .out_interface(&bridge_name)
+                    .in_interface(format!(r#""{bridge_name}""#))
+                    .out_interface(format!(r#""{bridge_name}""#))
                     .verdict(same_network_verdict)
                     .build()?;
 
@@ -389,15 +380,19 @@ impl Process<Nftables> for ContainerToContainerRule {
         trace!(ctx.logger, "Got network";
                     o!("network_name" => &self.network,
                         "network" => format!("{:?}", network)));
-        let network_id = network.id.as_ref().expect("Docker network ID missing");
-        let bridge_name = get_bridge_name(network)?;
+        let Some(network_id) = network.id.as_deref() else {
+            return Ok(None);
+        };
+        let Some(bridge_name) = docker_bridge_name(network)? else {
+            return Ok(None);
+        };
         trace!(ctx.logger, "Got bridge name";
                     o!("network_name" => &network.name,
                         "bridge_name" => &bridge_name));
 
         nft_rule
-            .in_interface(&bridge_name)
-            .out_interface(&bridge_name);
+            .in_interface(format!(r#""{bridge_name}""#))
+            .out_interface(format!(r#""{bridge_name}""#));
 
         if let Some(ref src_container) = self.src_container {
             trace!(ctx.logger, "Getting network for container");
@@ -414,22 +409,14 @@ impl Process<Nftables> for ContainerToContainerRule {
                         o!("network_name" => &network.name,
                             "src_network" => format!("{:?}", src_network)));
 
-            let bridge_name = get_bridge_name(network)?;
-            trace!(ctx.logger, "Got bridge name";
-                        o!("network_name" => &network.name,
-                            "bridge_name" => &bridge_name));
-
-            nft_rule
-                .in_interface(&bridge_name)
-                .out_interface(&bridge_name)
-                .source_address(
-                    src_network
-                        .ipv4_address
-                        .expect("IPv4 address for container missing")
-                        .split('/')
-                        .next()
-                        .ok_or_else(|| anyhow!("IPv4 address is empty"))?,
-                );
+            nft_rule.source_address(
+                src_network
+                    .ipv4_address
+                    .expect("IPv4 address for container missing")
+                    .split('/')
+                    .next()
+                    .ok_or_else(|| anyhow!("IPv4 address is empty"))?,
+            );
         }
 
         if let Some(ref dst_container) = self.dst_container {
@@ -446,12 +433,7 @@ impl Process<Nftables> for ContainerToContainerRule {
                         o!("network_name" => &network.name,
                             "dst_network" => format!("{:?}", dst_network)));
 
-            let bridge_name = get_bridge_name(network)?;
-            trace!(ctx.logger, "Got bridge name";
-                        o!("network_name" => &network.name,
-                            "bridge_name" => &bridge_name));
-
-            nft_rule.out_interface(&bridge_name).destination_address(
+            nft_rule.destination_address(
                 dst_network
                     .ipv4_address
                     .expect("IPv4 address for container missing")
@@ -492,14 +474,11 @@ impl Process<Nftables> for ContainerToWiderWorld<super::types::EgressRuleOptions
                        o!("part" => "container_to_wider_world",
                           "external_network_interface" => external_network_interface,
                           "default_policy" => &self.default_policy));
-                for network in ctx.network_map.values() {
-                    let bridge_name = get_bridge_name(network)?;
-                    trace!(ctx.logger, "Got bridge name";
-                           o!("network_name" => &network.name,
-                              "bridge_name" => &bridge_name));
+                for bridge in ctx.user_bridges() {
+                    let bridge_name = bridge?;
 
                     let rule = RuleBuilder::default()
-                        .in_interface(&bridge_name)
+                        .in_interface(format!(r#""{bridge_name}""#))
                         .out_interface(external_network_interface)
                         .verdict(self.default_policy)
                         .build()?;
@@ -537,13 +516,17 @@ impl Process<Nftables> for ContainerToWiderWorldRule<super::types::EgressRuleOpt
             let Some(network) = ctx.network_map.get(network_name) else {
                 return Ok(None);
             };
-            let network_id = network.id.as_ref().expect("Docker network ID missing");
-            let bridge_name = get_bridge_name(network)?;
+            let Some(network_id) = network.id.as_deref() else {
+                return Ok(None);
+            };
+            let Some(bridge_name) = docker_bridge_name(network)? else {
+                return Ok(None);
+            };
             trace!(ctx.logger, "Got bridge name";
                    o!("network_name" => network_name,
                       "bridge_name" => &bridge_name));
 
-            nft_rule.in_interface(&bridge_name);
+            nft_rule.in_interface(format!(r#""{bridge_name}""#));
 
             if let Some(ref src_container) = self.src_container {
                 let Some(src_network) = get_network_for_container(
@@ -615,14 +598,11 @@ impl Process<Nftables> for ContainerToHost {
         }
 
         // Default policy
-        for network in ctx.network_map.values() {
-            let bridge_name = get_bridge_name(network)?;
-            trace!(ctx.logger, "Got bridge name";
-                   o!("network_name" => &network.name,
-                      "bridge_name" => &bridge_name));
+        for bridge in ctx.user_bridges() {
+            let bridge_name = bridge?;
 
             let rule = RuleBuilder::default()
-                .in_interface(&bridge_name)
+                .in_interface(format!(r#""{bridge_name}""#))
                 .verdict(self.default_policy)
                 .build()?;
 
@@ -653,13 +633,17 @@ impl Process<Nftables> for ContainerToHostRule {
                    o!("network_name" => &network.name,
                       "network" => format!("{:?}", network)));
 
-        let network_id = network.id.as_ref().expect("Docker network ID missing");
-        let bridge_name = get_bridge_name(network)?;
+        let Some(network_id) = network.id.as_deref() else {
+            return Ok(None);
+        };
+        let Some(bridge_name) = docker_bridge_name(network)? else {
+            return Ok(None);
+        };
         trace!(ctx.logger, "Got bridge name";
                    o!("network_name" => &network.name,
                       "bridge_name" => &bridge_name));
 
-        nft_rule.in_interface(&bridge_name);
+        nft_rule.in_interface(format!(r#""{bridge_name}""#));
 
         if let Some(ref src_container) = self.src_container {
             let src_network = match get_network_for_container(
@@ -834,13 +818,17 @@ impl Process<Nftables> for WiderWorldToContainerRule {
                    o!("network_name" => &network.name,
                       "network" => format!("{:?}", network)));
 
-            let network_id = network.id.as_ref().expect("Docker network ID missing");
-            let bridge_name = get_bridge_name(network)?;
+            let Some(network_id) = network.id.as_deref() else {
+                return Ok(None);
+            };
+            let Some(bridge_name) = docker_bridge_name(network)? else {
+                return Ok(None);
+            };
             trace!(ctx.logger, "Got bridge name";
                    o!("network_name" => &network.name,
                       "bridge_name" => &bridge_name));
 
-            nft_forward_rule.out_interface(&bridge_name);
+            nft_forward_rule.out_interface(format!(r#""{bridge_name}""#));
 
             if let Some(dst_network) = get_network_for_container(
                 ctx.docker,
@@ -1015,7 +1003,7 @@ impl Process<Nftables> for ContainerDNATRule {
             let destination_port = port.container_port.unwrap_or(port.host_port);
             for bridge in &endpoints.source_bridges {
                 let mut rule = RuleBuilder::default();
-                rule.in_interface(bridge)
+                rule.in_interface(format!(r#""{bridge}""#))
                     .protocol(&port.family)
                     .destination_port(port.host_port.to_string())
                     .matches("fib daddr type local")

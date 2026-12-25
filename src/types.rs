@@ -9,6 +9,12 @@
 
 //! The types in this module make up the structure of the configuration-file(s).
 //!
+//! Use Docker network names in rules, for example `network = "egress"`. For bridge
+//! networks, DFW uses the interface specified by `com.docker.network.bridge.name`
+//! (for example `br-custom`) or derives `br-<first 12 network ID characters>` by default.
+//! Custom names must be 1–15 ASCII letters, digits, dots, underscores or hyphens, excluding
+//! `.` and `..`. Unsupported names fail rule generation to avoid unintended wildcard matches.
+//!
 //! # Example
 //!
 //! The following is an examplary TOML configuration, which will be parsed into this modules types.
