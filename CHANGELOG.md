@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+* Honor custom Docker bridge interface names in nftables and iptables rules. Thanks to [@SpielerB](https://github.com/SpielerB) for [#736](https://github.com/pitkley/dfw/pull/736).
 * Add `backend_options.packet_mark` to egress rules so actions such as setting Tailscale's routing mark can run after DFW's own mark assignment. Move packet-mark assignments out of `matches` to use the new field. Custom Rust backends without egress options can use `dfw::types::NoEgressRuleOptions` for their `EgressRuleOptions` associated type.
 * Update dependencies and switch to Rust edition 2024. The minimum supported Rust version is now 1.88.0.
 * Replace `failure` with `anyhow` and `thiserror`. Rust consumers implementing `FirewallBackend` or `Process` should use `dfw::errors::Result` in their method signatures.

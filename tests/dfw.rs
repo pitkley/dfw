@@ -419,5 +419,7 @@ dfw_tests!(
     R "002_gh_265_02" "002-gh-265/02";
     R "002_gh_265_03" "002-gh-265/03";
 
+    R "004_gh_736" "004-gh-736";
+
     R F "dnat_source_without_network" "dnat-source-without-network";
 );
