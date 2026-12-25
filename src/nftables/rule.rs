@@ -14,15 +14,31 @@ use crate::{
 };
 use anyhow::bail;
 use derive_builder::Builder;
+use std::fmt;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Interface<'a> {
+    /// A validated, concrete device name from Docker or a packet-mark rule.
+    Name(&'a str),
+    /// A configured nftables selector, possibly already quoted or containing a wildcard.
+    Expression(&'a str),
+}
+
+impl fmt::Display for Interface<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Name(name) => write!(f, r#""{name}""#),
+            Self::Expression(expression) => f.write_str(expression),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Builder)]
 #[builder(derive(Debug), pattern = "mutable", build_fn(skip))]
 #[allow(dead_code)]
-pub(crate) struct Rule {
-    #[builder(setter(into))]
-    pub in_interface: String,
-    #[builder(setter(into))]
-    pub out_interface: String,
+pub(crate) struct Rule<'a> {
+    pub in_interface: Interface<'a>,
+    pub out_interface: Interface<'a>,
     #[builder(setter(into))]
     pub source_address: String,
     #[builder(setter(into))]
@@ -48,7 +64,7 @@ pub(crate) struct Rule {
     pub dnat: String,
 }
 
-impl RuleBuilder {
+impl RuleBuilder<'_> {
     pub(crate) fn build(&self) -> Result<String> {
         let mut args: Vec<String> = Vec::new();
 
@@ -94,11 +110,11 @@ impl RuleBuilder {
             args.push("meta".to_owned());
             if let Some(in_interface) = &self.in_interface {
                 args.push("iifname".to_owned());
-                args.push(in_interface.to_owned());
+                args.push(in_interface.to_string());
             }
             if let Some(out_interface) = &self.out_interface {
                 args.push("oifname".to_owned());
-                args.push(out_interface.to_owned());
+                args.push(out_interface.to_string());
             }
         }
 
@@ -156,24 +172,38 @@ mod test {
     }
 
     #[test]
+    fn interface_names_are_quoted_and_expressions_are_preserved() {
+        let rule = RuleBuilder::default()
+            .in_interface(Interface::Name("meta"))
+            .out_interface(Interface::Expression(r#""eth*""#))
+            .verdict(RuleVerdict::Drop)
+            .build()
+            .unwrap();
+        assert_eq!(
+            rule,
+            r#"meta iifname "meta" oifname "eth*" meta mark set 0xdf drop"#
+        );
+    }
+
+    #[test]
     fn additional_matches_precede_the_packet_mark() {
         let rule = RuleBuilder::default()
-            .in_interface("docker0")
+            .in_interface(Interface::Name("docker0"))
             .matches("tcp dport 443")
             .verdict(RuleVerdict::Accept)
             .build()
             .unwrap();
         assert_eq!(
             rule,
-            "meta iifname docker0 tcp dport 443 meta mark set 0xdf accept"
+            "meta iifname \"docker0\" tcp dport 443 meta mark set 0xdf accept"
         );
     }
 
     #[test]
     fn packet_mark_action_follows_matches_and_preserves_dfw_mark() {
         let rule = RuleBuilder::default()
-            .in_interface("br-source")
-            .out_interface("tailscale0")
+            .in_interface(Interface::Name("br-source"))
+            .out_interface(Interface::Name("tailscale0"))
             .matches("tcp dport 443")
             .packet_mark(NftablesPacketMark {
                 preserve_mask: 0xff00ffff,
@@ -184,7 +214,7 @@ mod test {
             .unwrap();
         assert_eq!(
             rule,
-            "meta iifname br-source oifname tailscale0 tcp dport 443 meta mark set 0xdf meta mark set mark and 0xff00ffff or 0x40000 accept"
+            "meta iifname \"br-source\" oifname \"tailscale0\" tcp dport 443 meta mark set 0xdf meta mark set mark and 0xff00ffff or 0x40000 accept"
         );
     }
 }

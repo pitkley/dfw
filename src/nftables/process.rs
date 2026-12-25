@@ -10,7 +10,8 @@
 use super::{
     DFW_MARK, Family, Hook, NF_PRIORITY_INET_FILTER_ANY_DFW, NF_PRIORITY_IP_NAT_POSTROUTING_DFW,
     NF_PRIORITY_IP_NAT_PREROUTING_DFW, NF_PRIORITY_IP6_NAT_POSTROUTING_DFW,
-    NF_PRIORITY_IP6_NAT_PREROUTING_DFW, Nftables, Type, rule::RuleBuilder,
+    NF_PRIORITY_IP6_NAT_PREROUTING_DFW, Nftables, Type,
+    rule::{Interface, RuleBuilder},
 };
 use crate::{FirewallBackend, errors::*, process::*, types::*};
 use anyhow::{Context, anyhow};
@@ -253,14 +254,15 @@ impl Process<Nftables> for GlobalDefaults {
         if let Some(bridge_network) = ctx.network_map.get("bridge")
             && let Some(bridge_name) = docker_bridge_name(bridge_network)?
         {
+            let bridge = Interface::Name(&bridge_name);
             // Set policy for input-chain
             rules.push(add_rule(
                 Family::Inet,
                 "dfw",
                 "input",
                 &format!(
-                    "meta iifname \"{}\" meta mark set {DFW_MARK:#x} {}",
-                    bridge_name, self.default_docker_bridge_to_host_policy,
+                    "meta iifname {bridge} meta mark set {DFW_MARK:#x} {}",
+                    self.default_docker_bridge_to_host_policy,
                 ),
             ));
 
@@ -272,9 +274,8 @@ impl Process<Nftables> for GlobalDefaults {
                         "dfw",
                         "forward",
                         &format!(
-                            "meta iifname \"{}\" oifname {} meta mark set {DFW_MARK:#x} {}",
-                            bridge_name,
-                            external_network_interface,
+                            "meta iifname {bridge} oifname {} meta mark set {DFW_MARK:#x} {}",
+                            Interface::Expression(external_network_interface),
                             self.default_docker_bridge_to_host_policy,
                         ),
                     ));
@@ -308,7 +309,7 @@ impl Process<Nftables> for GlobalDefaults {
                     }
                 };
 
-                let selector_match = format!("meta oifname {selector}");
+                let selector_match = format!("meta oifname {}", Interface::Expression(selector));
                 if super::is_concrete_interface(selector) {
                     let extra_bits = extra_bits_by_interface
                         .get(selector.as_str())
@@ -320,7 +321,10 @@ impl Process<Nftables> for GlobalDefaults {
                     for (interface, extra_bits) in &extra_bits_by_interface {
                         if *extra_bits != 0 {
                             add_masquerade(
-                                &format!("{selector_match} meta oifname \"{interface}\""),
+                                &format!(
+                                    "{selector_match} meta oifname {}",
+                                    Interface::Name(interface)
+                                ),
                                 *extra_bits,
                             );
                         }
@@ -349,9 +353,10 @@ impl Process<Nftables> for ContainerToContainer {
 
         if let Some(same_network_verdict) = self.same_network_verdict {
             for bridge_name in ctx.all_bridges()? {
+                let bridge = Interface::Name(&bridge_name);
                 let rule = RuleBuilder::default()
-                    .in_interface(format!(r#""{bridge_name}""#))
-                    .out_interface(format!(r#""{bridge_name}""#))
+                    .in_interface(bridge)
+                    .out_interface(bridge)
                     .verdict(same_network_verdict)
                     .build()?;
 
@@ -390,9 +395,8 @@ impl Process<Nftables> for ContainerToContainerRule {
                     o!("network_name" => &network.name,
                         "bridge_name" => &bridge_name));
 
-        nft_rule
-            .in_interface(format!(r#""{bridge_name}""#))
-            .out_interface(format!(r#""{bridge_name}""#));
+        let bridge = Interface::Name(&bridge_name);
+        nft_rule.in_interface(bridge).out_interface(bridge);
 
         if let Some(ref src_container) = self.src_container {
             trace!(ctx.logger, "Getting network for container");
@@ -478,8 +482,8 @@ impl Process<Nftables> for ContainerToWiderWorld<super::types::EgressRuleOptions
                     let bridge_name = bridge?;
 
                     let rule = RuleBuilder::default()
-                        .in_interface(format!(r#""{bridge_name}""#))
-                        .out_interface(external_network_interface)
+                        .in_interface(Interface::Name(&bridge_name))
+                        .out_interface(Interface::Expression(external_network_interface))
                         .verdict(self.default_policy)
                         .build()?;
 
@@ -512,6 +516,7 @@ impl Process<Nftables> for ContainerToWiderWorldRule<super::types::EgressRuleOpt
             ));
         }
 
+        let bridge_name;
         if let Some(ref network_name) = self.network {
             let Some(network) = ctx.network_map.get(network_name) else {
                 return Ok(None);
@@ -519,14 +524,15 @@ impl Process<Nftables> for ContainerToWiderWorldRule<super::types::EgressRuleOpt
             let Some(network_id) = network.id.as_deref() else {
                 return Ok(None);
             };
-            let Some(bridge_name) = docker_bridge_name(network)? else {
-                return Ok(None);
+            bridge_name = match docker_bridge_name(network)? {
+                Some(name) => name,
+                None => return Ok(None),
             };
             trace!(ctx.logger, "Got bridge name";
                    o!("network_name" => network_name,
                       "bridge_name" => &bridge_name));
 
-            nft_rule.in_interface(format!(r#""{bridge_name}""#));
+            nft_rule.in_interface(Interface::Name(&bridge_name));
 
             if let Some(ref src_container) = self.src_container {
                 let Some(src_network) = get_network_for_container(
@@ -573,9 +579,9 @@ impl Process<Nftables> for ContainerToWiderWorldRule<super::types::EgressRuleOpt
             let interface = interface
                 .filter(|interface| super::is_concrete_interface(interface))
                 .ok_or(DFWError::InvalidPacketMarkInterface)?;
-            nft_rule.out_interface(format!(r#""{interface}""#));
+            nft_rule.out_interface(Interface::Name(interface));
         } else if let Some(interface) = interface {
-            nft_rule.out_interface(interface);
+            nft_rule.out_interface(Interface::Expression(interface));
         }
 
         let rule = nft_rule.build()?;
@@ -602,7 +608,7 @@ impl Process<Nftables> for ContainerToHost {
             let bridge_name = bridge?;
 
             let rule = RuleBuilder::default()
-                .in_interface(format!(r#""{bridge_name}""#))
+                .in_interface(Interface::Name(&bridge_name))
                 .verdict(self.default_policy)
                 .build()?;
 
@@ -643,7 +649,7 @@ impl Process<Nftables> for ContainerToHostRule {
                    o!("network_name" => &network.name,
                       "bridge_name" => &bridge_name));
 
-        nft_rule.in_interface(format!(r#""{bridge_name}""#));
+        nft_rule.in_interface(Interface::Name(&bridge_name));
 
         if let Some(ref src_container) = self.src_container {
             let src_network = match get_network_for_container(
@@ -715,8 +721,8 @@ impl WiderWorldToContainerRule {
         ctx: &ProcessContext<Nftables>,
         rules: &mut Vec<String>,
         source_cidrs: &[String],
-        nft_forward_rule: RuleBuilder,
-        nft_dnat_rule: RuleBuilder,
+        nft_forward_rule: RuleBuilder<'_>,
+        nft_dnat_rule: RuleBuilder<'_>,
     ) -> Result<()> {
         debug!(ctx.logger, "Generate extended FORWARD rules, source CIDRs (IPv4) were specified";
                o!("args" => format!("{:?}", nft_dnat_rule),
@@ -770,7 +776,7 @@ impl WiderWorldToContainerRule {
         ctx: &ProcessContext<Nftables>,
         rules: &mut Vec<String>,
         source_cidrs: &[String],
-        nft_mark_rule: RuleBuilder,
+        nft_mark_rule: RuleBuilder<'_>,
     ) -> Result<()> {
         debug!(ctx.logger, "Generate extended prerouting rules, source CIDRs (IPv6) were specified";
                o!("args" => format!("{:?}", nft_mark_rule),
@@ -828,7 +834,7 @@ impl Process<Nftables> for WiderWorldToContainerRule {
                    o!("network_name" => &network.name,
                       "bridge_name" => &bridge_name));
 
-            nft_forward_rule.out_interface(format!(r#""{bridge_name}""#));
+            nft_forward_rule.out_interface(Interface::Name(&bridge_name));
 
             if let Some(dst_network) = get_network_for_container(
                 ctx.docker,
@@ -904,26 +910,18 @@ impl Process<Nftables> for WiderWorldToContainerRule {
                    o!("args" => format!("{:?}", nft_mark_rule)));
             nft_mark_rule.build()?;
 
-            if let Some(ref external_network_interface) = self.external_network_interface {
-                trace!(ctx.logger, "Rule has specific external network interface";
-                       o!("external_network_interface" => external_network_interface));
-
-                nft_forward_rule.in_interface(external_network_interface);
-                nft_dnat_rule.in_interface(external_network_interface);
-                nft_mark_rule.in_interface(external_network_interface);
-            } else if let Some(ref primary_external_network_interface) =
-                ctx.primary_external_network_interface
-            {
-                trace!(ctx.logger, "Rule uses primary external network interface";
-                       o!("external_network_interface" => primary_external_network_interface));
-
-                nft_forward_rule.in_interface(primary_external_network_interface);
-                nft_dnat_rule.in_interface(primary_external_network_interface);
-                nft_mark_rule.in_interface(primary_external_network_interface);
-            } else {
-                // The DNAT rule requires the external interface
+            // The DNAT rule requires an external interface.
+            let Some(interface) = self
+                .external_network_interface
+                .as_ref()
+                .or(ctx.primary_external_network_interface.as_ref())
+            else {
                 return Ok(None);
-            }
+            };
+            let selector = Interface::Expression(interface);
+            nft_forward_rule.in_interface(selector);
+            nft_dnat_rule.in_interface(selector);
+            nft_mark_rule.in_interface(selector);
 
             // If source CIDRs have been specified, create the FORWARD-rules as required to
             // restrict the traffic as intended.
@@ -1003,7 +1001,7 @@ impl Process<Nftables> for ContainerDNATRule {
             let destination_port = port.container_port.unwrap_or(port.host_port);
             for bridge in &endpoints.source_bridges {
                 let mut rule = RuleBuilder::default();
-                rule.in_interface(format!(r#""{bridge}""#))
+                rule.in_interface(Interface::Name(bridge))
                     .protocol(&port.family)
                     .destination_port(port.host_port.to_string())
                     .matches("fib daddr type local")
