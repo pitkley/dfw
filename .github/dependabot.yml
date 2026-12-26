@@ -3,10 +3,32 @@ updates:
 - package-ecosystem: cargo
   directory: "/"
   schedule:
-    interval: daily
+    interval: weekly
     time: '04:00'
   open-pull-requests-limit: 10
+  groups:
+    cargo-patches:
+      patterns: ["*"]
+      update-types: ["patch"]
+    # Only group minor bumps for crates that have reached 1.0.
+    cargo-minors:
+      patterns:
+      - anyhow
+      - clap
+      - regex
+      - serde
+      - slog
+      - sloggers
+      - tempfile
+      - thiserror
+      - tokio
+      - toml
+      update-types: ["minor"]
 - package-ecosystem: github-actions
   directory: "/"
   schedule:
     interval: weekly
+  groups:
+    actions-compatible:
+      patterns: ["*"]
+      update-types: ["minor", "patch"]

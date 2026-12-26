@@ -14,6 +14,20 @@ permissions:
   contents: read
 
 jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    steps:
+    - name: Checkout
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        persist-credentials: false
+    - name: Install cargo-audit
+      uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+      with:
+        tool: cargo-audit@0.23.0
+    - name: Check Cargo.lock against RustSec advisories
+      run: cargo audit
+
   check-license-headers:
     runs-on: ubuntu-24.04
 
@@ -118,7 +132,7 @@ jobs:
   required-ci:
     name: Required CI
     if: ${{ always() }}
-    needs: [check-license-headers, rustfmt, clippy, yamllint, build-and-test]
+    needs: [audit, check-license-headers, rustfmt, clippy, yamllint, build-and-test]
     runs-on: ubuntu-24.04
     permissions: {}
     steps:
