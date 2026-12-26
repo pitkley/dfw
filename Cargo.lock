@@ -384,7 +384,6 @@ dependencies = [
  "time",
  "tokio",
  "toml",
- "url",
 ]
 
 [[package]]
